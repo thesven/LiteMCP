@@ -15,7 +15,8 @@ import {
   MCPSamplingRequest,
   MCPSamplingHandler,
   MCPLogLevel,
-  MCPLogEntry
+  MCPLogEntry,
+  MCPServerOptions
 } from './types.js';
 
 const JsonRpcRequestSchema = z.object({
@@ -33,7 +34,7 @@ const JsonRpcRequestSchema = z.object({
  * 
  * @example
  * ```typescript
- * import { MCPServer, createTool } from 'litemcp';
+ * import { MCPServer, createBearerAuth, createTool } from 'litemcp';
  * 
  * const server = new MCPServer({
  *   name: "my-server",
@@ -41,6 +42,8 @@ const JsonRpcRequestSchema = z.object({
  * }, {
  *   tools: { listChanged: true },
  *   resources: { subscribe: true }
+ * }, {
+ *   authenticate: createBearerAuth(env => env.MCP_AUTH_TOKEN)
  * });
  * 
  * // Add tools, resources, prompts...
@@ -71,16 +74,30 @@ export class MCPServer {
   private capabilities: MCPCapabilities;
   /** Current logging level */
   private logLevel: MCPLogLevel = 'info';
+  /** Caller check and allowed browser origins */
+  private options: MCPServerOptions;
 
   /**
    * Creates a new MCP server instance.
    * 
    * @param serverInfo - Basic information about this server (name, version)
    * @param capabilities - Capabilities this server supports (tools, resources, prompts, etc.)
+   * @param options - How to identify callers, and which browser origins may call this server
+   * @throws If `options.authenticate` is not a function
    */
-  constructor(serverInfo: MCPServerInfo, capabilities: MCPCapabilities = { tools: {} }) {
+  constructor(
+    serverInfo: MCPServerInfo,
+    capabilities: MCPCapabilities = { tools: {} },
+    options: MCPServerOptions
+  ) {
+    if (typeof options?.authenticate !== 'function') {
+      throw new Error(
+        'MCPServer needs an authenticate function, or anyone with the URL could use it'
+      );
+    }
     this.serverInfo = serverInfo;
     this.capabilities = capabilities;
+    this.options = options;
   }
 
   /**
@@ -243,28 +260,66 @@ export class MCPServer {
 
   /**
    * Main entry point for handling HTTP requests to this MCP server.
-   * Processes JSON-RPC requests and returns appropriate responses.
-   * Includes CORS support and error handling.
+   * Rejects unlisted browser origins and unidentified callers, then processes the
+   * JSON-RPC request. Includes CORS support and error handling.
    * 
    * @param request - The incoming HTTP request
+   * @param env - Runtime bindings and secrets, passed to `authenticate`
+   * @param ctx - Runtime execution context, passed to `authenticate`
    * @returns Promise that resolves to an HTTP response
    * 
    * @example
    * ```typescript
    * // In a Cloudflare Worker or similar environment:
    * export default {
-   *   async fetch(request: Request): Promise<Response> {
-   *     return server.handleRequest(request);
+   *   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+   *     return server.handleRequest(request, env, ctx);
    *   }
    * };
    * ```
    */
-  async handleRequest(request: Request): Promise<Response> {
-    // Handle CORS preflight
-    if (request.method === 'OPTIONS') {
-      return this.createCorsResponse();
+  async handleRequest(request: Request, env?: any, ctx?: any): Promise<Response> {
+    // Browsers send Origin. Reject any origin that isn't on the list.
+    const origin = request.headers.get('Origin');
+    if (origin !== null && !this.options.allowedOrigins?.includes(origin)) {
+      return new Response('Forbidden', { status: 403 });
     }
 
+    // A CORS preflight never carries credentials, so answer it before the caller check
+    if (request.method === 'OPTIONS') {
+      return this.withCorsHeaders(new Response(null, { status: 204 }), origin);
+    }
+
+    // Identify the caller before reading the body or touching any handler
+    const refusal = await this.refuseUnknownCaller(request, env, ctx);
+    return this.withCorsHeaders(refusal ?? (await this.dispatch(request)), origin);
+  }
+
+  /** Returns the response that turns the caller away, or null when the caller is known. */
+  private async refuseUnknownCaller(
+    request: Request,
+    env: any,
+    ctx: any
+  ): Promise<Response | null> {
+    try {
+      const caller = await this.options.authenticate(request, env, ctx);
+      if (typeof caller?.id === 'string' && caller.id !== '') {
+        return null;
+      }
+    } catch (error) {
+      // Log the reason for the operator. The caller only learns that the check failed.
+      // eslint-disable-next-line no-console
+      console.error('MCP authentication check failed:', error);
+      return new Response('Authentication check failed', { status: 500 });
+    }
+
+    return new Response('Unauthorized', {
+      status: 401,
+      headers: { 'WWW-Authenticate': 'Bearer' },
+    });
+  }
+
+  private async dispatch(request: Request): Promise<Response> {
     // Handle GET requests for SSE and testing
     if (request.method === 'GET') {
       return this.handleGetRequest(request);
@@ -278,15 +333,14 @@ export class MCPServer {
     return new Response('Method not allowed', { status: 405 });
   }
 
-  private createCorsResponse(): Response {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type',
-      },
-    });
+  private withCorsHeaders(response: Response, origin: string | null): Response {
+    if (origin !== null) {
+      response.headers.set('Access-Control-Allow-Origin', origin);
+      response.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      response.headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      response.headers.set('Vary', 'Origin');
+    }
+    return response;
   }
 
   private handleGetRequest(request: Request): Response {
@@ -300,7 +354,6 @@ export class MCPServer {
         status: 200,
         headers: {
           'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*',
         },
       });
     }
@@ -329,7 +382,6 @@ export class MCPServer {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         'Connection': 'keep-alive',
-        'Access-Control-Allow-Origin': '*',
       },
     });
   }
@@ -358,7 +410,6 @@ export class MCPServer {
         status: 200,
         headers: {
           'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*',
         },
       });
 
@@ -546,7 +597,6 @@ export class MCPServer {
       status: 500,
       headers: {
         'Content-Type': 'application/json',
-        'Access-Control-Allow-Origin': '*',
       },
     });
   }

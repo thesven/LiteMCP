@@ -478,3 +478,44 @@ export interface MCPLogEntry {
   /** Optional identifier for the component that generated this log */
   logger?: string;
 }
+
+// Authentication types
+
+/**
+ * A caller that `authenticate` has identified.
+ */
+export interface MCPCaller {
+  /** Non-empty identifier for the caller, such as a user ID */
+  id: string;
+}
+
+/**
+ * Function signature for identifying the caller of an HTTP request.
+ * Runs before the request body is read and before any tool, resource, or prompt handler.
+ * 
+ * @param request - The incoming HTTP request. Don't read its body here, or the server can't.
+ * @param env - The `env` passed to `handleRequest`
+ * @param ctx - The `ctx` passed to `handleRequest`
+ * @returns The caller, or null to reject the request with a 401
+ * 
+ * @example
+ * ```typescript
+ * const authenticate: MCPAuthenticate = async (request, env) => {
+ *   const session = await env.SESSIONS.get(request.headers.get("X-Session") ?? "", "json");
+ *   return session ? { id: session.userId } : null;
+ * };
+ * ```
+ */
+export interface MCPAuthenticate {
+  (request: Request, env?: any, ctx?: any): Promise<MCPCaller | null>;
+}
+
+/**
+ * Security options for an MCP server.
+ */
+export interface MCPServerOptions {
+  /** Identifies the caller of every request. Return null to reject it. */
+  authenticate: MCPAuthenticate;
+  /** Browser origins that may call this server, such as "https://app.example.com". Default: none. */
+  allowedOrigins?: string[];
+}

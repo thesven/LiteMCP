@@ -50,6 +50,7 @@ docs/
 
 # Cloudflare Workers
 .wrangler/
+.dev.vars*
 wrangler.toml.local
 
 # Temporary files
