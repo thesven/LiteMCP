@@ -4,6 +4,7 @@ This is an example Cloudflare Workers deployment using the LiteMCP library. It d
 
 ## Features
 
+- **Caller Check**: Refuses requests that don't carry your token
 - **BTC Price Tool**: Get real-time Bitcoin price data from CoinGecko API
 - **Caching**: Uses Cloudflare KV for API response caching (5-minute TTL)
 - **Worker Optimized**: Built specifically for Cloudflare Workers
@@ -36,7 +37,12 @@ This is an example Cloudflare Workers deployment using the LiteMCP library. It d
    pnpm build:lib
    ```
 
-3. **Run locally:**
+3. **Create a token for local requests** (`.dev.vars` is ignored by git):
+   ```bash
+   echo "MCP_AUTH_TOKEN=$(openssl rand -hex 32)" > packages/example-server/.dev.vars
+   ```
+
+4. **Run locally:**
    ```bash
    pnpm dev  # This runs the example server locally
    ```
@@ -68,7 +74,15 @@ This is an example Cloudflare Workers deployment using the LiteMCP library. It d
    pnpm deploy
    ```
 
-4. **Your worker is now live!** The deployment will show your worker URL, e.g.:
+4. **Set the token that callers must send:**
+   ```bash
+   export MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+   printf '%s' "$MCP_AUTH_TOKEN" | npx wrangler secret put MCP_AUTH_TOKEN
+   ```
+
+   Until it is set, the server refuses every request.
+
+5. **Your worker is now live!** The deployment will show your worker URL, e.g.:
    ```
    https://litemcp-example-server.your-subdomain.workers.dev
    ```
@@ -104,11 +118,16 @@ Get current Bitcoin price and market data.
 You can test the server by sending HTTP requests:
 
 ```bash
+# Without the token: expect 401
+curl -i https://your-worker.your-subdomain.workers.dev/tools/list
+
 # Get available tools
-curl https://your-worker.your-subdomain.workers.dev/tools/list
+curl https://your-worker.your-subdomain.workers.dev/tools/list \
+  -H "Authorization: Bearer $MCP_AUTH_TOKEN"
 
 # Call the BTC price tool
 curl -X POST https://your-worker.your-subdomain.workers.dev \
+  -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "jsonrpc": "2.0",
@@ -126,6 +145,10 @@ curl -X POST https://your-worker.your-subdomain.workers.dev \
 
 ## Environment Variables
 
+Set this as a secret with `wrangler secret put`, never in `wrangler.toml`:
+
+- `MCP_AUTH_TOKEN` (required): Token that callers send as `Authorization: Bearer <token>`
+
 Set these in your `wrangler.toml` or Cloudflare dashboard:
 
 - `MCP_SERVER_NAME`: Name of your MCP server (default: "LiteMCP BTC Price Server")
@@ -135,6 +158,7 @@ Set these in your `wrangler.toml` or Cloudflare dashboard:
 
 This example demonstrates:
 - How to create MCP tools with LiteMCP
+- How to require a token on every request
 - Cloudflare Workers integration
 - API caching with KV storage
 - Error handling and data validation

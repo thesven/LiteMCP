@@ -1,9 +1,10 @@
-import { MCPServer, createTool } from 'litemcp';
+import { MCPServer, createBearerAuth, createTool } from 'litemcp';
 
 // Define the environment interface for Cloudflare Workers
 interface Env {
   MCP_SERVER_NAME?: string;
   MCP_SERVER_VERSION?: string;
+  MCP_AUTH_TOKEN?: string; // Secret that callers send as a bearer token
   CACHE?: any; // KV namespace
 }
 
@@ -199,6 +200,9 @@ export default {
         resources: {},
         prompts: {},
         sampling: {}
+      },
+      {
+        authenticate: createBearerAuth((env: Env) => env.MCP_AUTH_TOKEN)
       }
     );
 
@@ -206,6 +210,6 @@ export default {
     server.addTool(btcPriceTool, btcPriceHandler);
 
     // Handle the request
-    return await server.handleRequest(request);
+    return await server.handleRequest(request, env);
   }
 } as any; // Worker handler

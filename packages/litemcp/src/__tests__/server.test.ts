@@ -1,11 +1,12 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { MCPServer } from '../server.js';
-import { MCPServerInfo, MCPCapabilities } from '../types.js';
+import { MCPServerInfo, MCPCapabilities, MCPServerOptions } from '../types.js';
 
 describe('MCPServer', () => {
   let server: MCPServer;
   let serverInfo: MCPServerInfo;
   let capabilities: MCPCapabilities;
+  const options: MCPServerOptions = { authenticate: async () => ({ id: 'test-caller' }) };
 
   beforeEach(() => {
     serverInfo = {
@@ -20,12 +21,12 @@ describe('MCPServer', () => {
       sampling: {},
     };
 
-    server = new MCPServer(serverInfo, capabilities);
+    server = new MCPServer(serverInfo, capabilities, options);
   });
 
   describe('constructor', () => {
     it('should create server with default capabilities', () => {
-      const simpleServer = new MCPServer(serverInfo);
+      const simpleServer = new MCPServer(serverInfo, undefined, options);
       expect(simpleServer).toBeInstanceOf(MCPServer);
     });
 
@@ -128,11 +129,16 @@ describe('MCPServer', () => {
 
   describe('handleRequest', () => {
     it('should handle CORS preflight request', async () => {
-      const request = new Request('http://localhost', { method: 'OPTIONS' });
+      const origin = 'https://app.example.com';
+      server = new MCPServer(serverInfo, capabilities, { ...options, allowedOrigins: [origin] });
+      const request = new Request('http://localhost', {
+        method: 'OPTIONS',
+        headers: { Origin: origin },
+      });
       const response = await server.handleRequest(request);
 
       expect(response.status).toBe(204);
-      expect(response.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      expect(response.headers.get('Access-Control-Allow-Origin')).toBe(origin);
       expect(response.headers.get('Access-Control-Allow-Methods')).toBe('GET, POST, OPTIONS');
     });
 

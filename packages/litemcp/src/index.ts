@@ -1,4 +1,5 @@
 export { MCPServer } from './server.js';
+export { createBearerAuth } from './auth.js';
 export { createTool } from './tool.js';
 export { 
   createResource, 
@@ -44,6 +45,9 @@ export type {
   MCPSamplingHandler,
   MCPModelPreferences,
   MCPLogLevel,
-  MCPLogEntry
+  MCPLogEntry,
+  MCPCaller,
+  MCPAuthenticate,
+  MCPServerOptions
 } from './types.js';
 export type { ToolConfig } from './tool.js';

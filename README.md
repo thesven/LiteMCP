@@ -21,7 +21,8 @@ This monorepo contains **LiteMCP**, a complete implementation of the [Model Cont
 - **Cloudflare Workers** - Edge deployment with global distribution
 - **TypeScript** - Full type safety and excellent developer experience
 - **JSON-RPC 2.0** - Standards-compliant protocol implementation
-- **CORS Support** - Ready for web client integration
+- **Caller Authentication** - Every request is checked before a tool runs
+- **CORS Support** - Allow the web clients you list
 - **SSE Streaming** - Real-time connection support
 
 ## 📋 Current Tools
@@ -66,16 +67,22 @@ npm install litemcp
 ```
 
 ```typescript
-import { MCPServer, createTool } from 'litemcp';
+import { MCPServer, createBearerAuth, createTool } from 'litemcp';
 
-const server = new MCPServer({
-  name: 'my-server',
-  version: '1.0.0'
-});
+const server = new MCPServer(
+  { name: 'my-server', version: '1.0.0' },
+  { tools: {} },
+  { authenticate: createBearerAuth(env => env.MCP_AUTH_TOKEN) }
+);
 
 // Add your tools, resources, prompts...
-// See packages/litemcp/README.md for full documentation
+
+export default {
+  fetch: (request, env, ctx) => server.handleRequest(request, env, ctx),
+};
 ```
+
+The server can't be created without `authenticate`. See [Authentication](./packages/litemcp/README.md#authentication) for the options, and [Upgrading](./packages/litemcp/README.md#upgrading) if your code calls `new MCPServer(info, capabilities)`.
 
 ### Option 2: Deploy the Example Server
 
@@ -89,6 +96,9 @@ pnpm install
 ```bash
 # Build the library
 pnpm build:lib
+
+# Create a token for local requests (this file is ignored by git)
+echo "MCP_AUTH_TOKEN=$(openssl rand -hex 32)" > packages/example-server/.dev.vars
 
 # Start local development server
 pnpm dev
@@ -132,7 +142,18 @@ pnpm dev
    wrangler deploy --name your-custom-name
    ```
 
+6. **Set the token that callers must send:**
+   ```bash
+   cd packages/example-server
+   export MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+   printf '%s' "$MCP_AUTH_TOKEN" | npx wrangler secret put MCP_AUTH_TOKEN
+   ```
+
+   Until it is set, the server refuses every request. If you deployed under another name, add `--name your-custom-name`.
+
 #### Environment Variables
+
+`MCP_AUTH_TOKEN` is required. It is a secret, so set it with `wrangler secret put` as above, never in `wrangler.toml`.
 
 Set these in your Cloudflare dashboard or `wrangler.toml`:
 
@@ -142,25 +163,18 @@ MCP_SERVER_NAME="My BTC Price Server"
 MCP_SERVER_VERSION="1.0.0"
 ```
 
-### Configure Claude Desktop
+### Connect a Client
 
-Once deployed, add your MCP server to Claude Desktop:
+The server only answers callers that send the token. In Claude Code, export the token as `MCP_AUTH_TOKEN` and add the server:
 
-1. **Open Claude Desktop settings** and locate the MCP servers configuration
-2. **Add your deployed worker URL:**
-
-```json
-{
-  "mcpServers": {
-    "litemcp-btc-server": {
-      "url": "https://your-worker-name.your-subdomain.workers.dev/"
-    }
-  }
-}
+```bash
+claude mcp add --transport http litemcp-btc-server https://your-worker-name.your-subdomain.workers.dev/ \
+  --header "Authorization: Bearer $MCP_AUTH_TOKEN"
 ```
 
-3. **Restart Claude Desktop** to load the new server
-4. **Test the connection** by asking Claude about Bitcoin prices
+Any other client works too, as long as you can set an `Authorization` header for the server.
+
+Claude Desktop and claude.ai connect to remote servers through custom connectors, which sign in with OAuth. Fixed request headers are [in beta for some organizations](https://claude.com/docs/connectors/building/authentication). To use the server there, put [OAuth in front of it](./packages/litemcp/README.md#oauth).
 
 Example prompts to try:
 - "What's the current Bitcoin price?"
@@ -382,7 +396,8 @@ Most external APIs block Cloudflare Workers (and other edge platforms) to preven
 
 ### Environment Variables
 ```bash
-# No environment variables required for basic operation
+# Required by the example server: the token that callers must send (a secret)
+# MCP_AUTH_TOKEN
 # Add your API keys here if needed for external services
 ```
 
@@ -415,7 +430,7 @@ The server supports all MCP capabilities:
 1. **Fork the repository**
 2. **Create a feature branch**
 3. **Add your tool/resource/prompt**
-4. **Test with Claude Desktop**
+4. **Test with an MCP client**
 5. **Submit a pull request**
 
 ### Adding New Data Sources

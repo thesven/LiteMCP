@@ -12,7 +12,8 @@ A clean and simple library for building Model Context Protocol (MCP) servers on 
   - Logging (logging/setLevel)
 - ✅ **JSON-RPC 2.0 compliant**
 - ✅ **Server-Sent Events (SSE)** support for streaming
-- ✅ **CORS handling**
+- ✅ **Caller authentication** on every request
+- ✅ **CORS handling** for the browser origins you list
 - ✅ **TypeScript support** with comprehensive type definitions
 - ✅ **Easy registration** for tools, resources, and prompts
 - ✅ **Helper functions** for common use cases
@@ -23,13 +24,16 @@ A clean and simple library for building Model Context Protocol (MCP) servers on 
 ### 1. Create an MCP Server
 
 ```typescript
-import { MCPServer } from './lib/mcp-cloudflare/index.js';
+import { MCPServer, createBearerAuth } from './lib/mcp-cloudflare/index.js';
 
-const server = new MCPServer({
-  name: 'my-mcp-server',
-  version: '1.0.0'
-});
+const server = new MCPServer(
+  { name: 'my-mcp-server', version: '1.0.0' },
+  { tools: {} },
+  { authenticate: createBearerAuth(env => env.MCP_AUTH_TOKEN) }
+);
 ```
+
+`authenticate` is required. See [Authentication](#authentication).
 
 ### 2. Create Tools
 
@@ -64,11 +68,86 @@ server.addTool(myTool.tool, myTool.handler);
 
 // Export the worker
 export default {
-  async fetch(request: Request): Promise<Response> {
-    return server.handleRequest(request);
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    return server.handleRequest(request, env, ctx);
   },
 };
 ```
+
+## Authentication
+
+A deployed server's URL is public, so `MCPServer` checks every request before it reads the body or runs a handler:
+
+| Request | Response |
+| --- | --- |
+| Has an `Origin` header that isn't in `allowedOrigins` | `403` |
+| `authenticate` returns `null` | `401` with `WWW-Authenticate: Bearer` |
+| `authenticate` throws | `500`, with the reason in your logs only |
+| `authenticate` returns `{ id }` | Handled as usual |
+
+### One shared token
+
+`createBearerAuth` suits a private server whose clients can all send a header. Create a long random token and store it as a secret:
+
+```bash
+export MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+printf '%s' "$MCP_AUTH_TOKEN" | npx wrangler secret put MCP_AUTH_TOKEN
+```
+
+Then confirm that a request without it is refused:
+
+```bash
+# Expect 401
+curl -i https://your-worker.your-subdomain.workers.dev/tools/list
+
+# Expect 200 and the tool list
+curl -i https://your-worker.your-subdomain.workers.dev/tools/list \
+  -H "Authorization: Bearer $MCP_AUTH_TOKEN"
+```
+
+While the secret is missing, every request gets a `500`. Outside Workers, read the token from wherever you keep it, for example `createBearerAuth(() => process.env.MCP_AUTH_TOKEN)`.
+
+### OAuth
+
+When other people will connect, use OAuth, so each person signs in and can be removed. On Workers, [Cloudflare's OAuth library](https://developers.cloudflare.com/agents/model-context-protocol/protocol/authorization/) checks the token before your handler runs. Call `server.handleRequest(request, env, ctx)` from that handler, and have `authenticate` return the user the library verified.
+
+### Your own check
+
+`authenticate` receives the request, `env`, and `ctx`. Return an object with an `id`, or `null` to refuse:
+
+```typescript
+const authenticate: MCPAuthenticate = async (request, env) => {
+  const session = await env.SESSIONS.get(request.headers.get('X-Session') ?? '', 'json');
+  return session ? { id: session.userId } : null;
+};
+```
+
+Don't read the request body in `authenticate`, because the server needs it afterwards.
+
+To run a server that anyone may use, say so in code: `authenticate: async () => ({ id: 'public' })`. Everyone who finds the URL can then call every tool.
+
+### Browser clients
+
+List the origins that may call the server. Other origins get a `403`, even with a valid token:
+
+```typescript
+{ authenticate, allowedOrigins: ['https://app.example.com'] }
+```
+
+### What this doesn't cover
+
+Every known caller can use every tool, and handlers don't receive the caller. Tool arguments aren't checked against `inputSchema` either, so validate them in the handler.
+
+### Upgrading
+
+`MCPServer` used to answer anyone. This is a breaking change:
+
+1. Pass `authenticate` as the third argument. `new MCPServer(info)` and `new MCPServer(info, capabilities)` now throw.
+2. If your check needs secrets or bindings, call `handleRequest(request, env, ctx)`.
+3. Send the credential from every client, including requests to `GET /tools/list`.
+4. If web pages call the server, list their origins in `allowedOrigins`. Responses no longer allow every origin.
+
+If your Worker already checks callers before `handleRequest`, move that check into `authenticate`.
 
 ## API Reference
 
@@ -78,7 +157,11 @@ The main server class that handles MCP protocol requests.
 
 ```typescript
 class MCPServer {
-  constructor(serverInfo: MCPServerInfo, capabilities?: MCPCapabilities)
+  constructor(
+    serverInfo: MCPServerInfo,
+    capabilities: MCPCapabilities | undefined,
+    options: MCPServerOptions
+  )
   
   // Tools
   addTool<T, R>(tool: MCPTool, handler: MCPToolHandler<T, R>): void
@@ -97,11 +180,21 @@ class MCPServer {
   setLogLevel(level: MCPLogLevel): void
   
   // Request handling
-  handleRequest(request: Request): Promise<Response>
+  handleRequest(request: Request, env?: any, ctx?: any): Promise<Response>
 }
 ```
 
 ### Helper Functions
+
+#### createBearerAuth
+
+Create an `authenticate` function that accepts one shared bearer token.
+
+```typescript
+function createBearerAuth(
+  getToken: (env: any) => string | undefined
+): MCPAuthenticate
+```
 
 #### createTool
 
@@ -222,6 +315,15 @@ interface MCPServerInfo {
   version: string;
 }
 
+interface MCPServerOptions {
+  authenticate: MCPAuthenticate;
+  allowedOrigins?: string[];
+}
+
+interface MCPAuthenticate {
+  (request: Request, env?: any, ctx?: any): Promise<{ id: string } | null>;
+}
+
 interface MCPTool {
   name: string;
   description: string;
@@ -240,13 +342,14 @@ interface MCPToolHandler<T = any, R = any> {
 ## Example: Complete Worker
 
 ```typescript
-import { MCPServer, createTool } from './lib/mcp-cloudflare/index.js';
+import { MCPServer, createBearerAuth, createTool } from './lib/mcp-cloudflare/index.js';
 
 // Create server
-const server = new MCPServer({
-  name: 'example-server',
-  version: '1.0.0'
-});
+const server = new MCPServer(
+  { name: 'example-server', version: '1.0.0' },
+  { tools: {} },
+  { authenticate: createBearerAuth(env => env.MCP_AUTH_TOKEN) }
+);
 
 // Create a calculator tool
 const calculatorTool = createTool({
@@ -288,8 +391,8 @@ server.addTool(calculatorTool.tool, calculatorTool.handler);
 
 // Export worker
 export default {
-  async fetch(request: Request): Promise<Response> {
-    return server.handleRequest(request);
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    return server.handleRequest(request, env, ctx);
   },
 };
 ```
@@ -299,13 +402,15 @@ export default {
 Resources allow you to expose data and content to MCP clients.
 
 ```typescript
-import { MCPServer, createTextResource, createResourceTemplate } from './lib/mcp-cloudflare/index.js';
+import { MCPServer, createBearerAuth, createTextResource, createResourceTemplate } from './lib/mcp-cloudflare/index.js';
 
 const server = new MCPServer({
   name: 'resource-server',
   version: '1.0.0'
 }, {
   resources: {}
+}, {
+  authenticate: createBearerAuth(env => env.MCP_AUTH_TOKEN)
 });
 
 // Static text resource
@@ -347,13 +452,15 @@ server.addResourceTemplate(logTemplate, logHandler);
 Prompts provide reusable templates for LLM interactions.
 
 ```typescript
-import { MCPServer, createSimplePrompt, createMultiStepPrompt } from './lib/mcp-cloudflare/index.js';
+import { MCPServer, createBearerAuth, createSimplePrompt, createMultiStepPrompt } from './lib/mcp-cloudflare/index.js';
 
 const server = new MCPServer({
   name: 'prompt-server',
   version: '1.0.0'
 }, {
   prompts: {}
+}, {
+  authenticate: createBearerAuth(env => env.MCP_AUTH_TOKEN)
 });
 
 // Simple prompt with arguments
@@ -407,6 +514,7 @@ Sampling allows your server to request LLM completions from clients.
 ```typescript
 import { 
   MCPServer, 
+  createBearerAuth,
   createSamplingHandler,
   createSimpleSamplingRequest,
   createCodeReviewSamplingRequest
@@ -417,6 +525,8 @@ const server = new MCPServer({
   version: '1.0.0'
 }, {
   sampling: {}
+}, {
+  authenticate: createBearerAuth(env => env.MCP_AUTH_TOKEN)
 });
 
 // Set up a sampling handler that the client will call
@@ -528,19 +638,18 @@ const { tool: codeReviewTool, handler: codeReviewHandler } = createTool({
 server.addTool(codeReviewTool, codeReviewHandler);
 ```
 
-## Usage with Claude Desktop
+## Connect a Client
 
-Add to your Claude Desktop config:
+The server only answers callers that send the token. In Claude Code, export the token as `MCP_AUTH_TOKEN` and add the server:
 
-```json
-{
-  "mcpServers": {
-    "my-server": {
-      "url": "https://your-worker.your-subdomain.workers.dev/"
-    }
-  }
-}
+```bash
+claude mcp add --transport http my-server https://your-worker.your-subdomain.workers.dev/ \
+  --header "Authorization: Bearer $MCP_AUTH_TOKEN"
 ```
+
+Any other client works too, as long as you can set an `Authorization` header for the server.
+
+Claude Desktop and claude.ai connect to remote servers through custom connectors, which sign in with OAuth. Fixed request headers are [in beta for some organizations](https://claude.com/docs/connectors/building/authentication). To use the server there, put [OAuth in front of it](#oauth).
 
 ## Development
 
@@ -548,7 +657,7 @@ The library automatically handles:
 - MCP protocol initialization
 - JSON-RPC request/response formatting
 - Error handling and proper HTTP status codes
-- CORS headers for web clients
+- CORS headers for the web clients you list
 - Server-Sent Events for streaming connections
 
-No additional setup required!
+You supply the caller check. See [Authentication](#authentication).
